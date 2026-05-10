@@ -1,0 +1,6 @@
+data/*.db
+data/*.db-journal
+__pycache__/
+.streamlit/secrets.toml
+.tools/
+.vs/
