@@ -9,6 +9,13 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+from wave_iform import (
+    compute_iform_contour,
+    extract_design_waves,
+    parse_wave_scatter,
+    scatter_probability_matrix,
+)
+
 
 DB_PATH = Path("data/dashboard.db")
 
@@ -1377,6 +1384,147 @@ def show_rao_tab():
     st.dataframe(filtered.drop(columns=["series"]), use_container_width=True, hide_index=True)
 
 
+def show_wave_iform_tab():
+    st.subheader("Wave Scatter IFORM")
+
+    controls, output = st.columns([1, 2])
+    with controls:
+        scatter_file = st.file_uploader(
+            "Wave scatter CSV/XLSX",
+            type=["csv", "xlsx"],
+            key="wave_scatter_upload",
+        )
+        return_period = st.number_input(
+            "Return period [year]",
+            min_value=0.1,
+            value=100.0,
+            step=10.0,
+        )
+        duration_hours = st.number_input(
+            "Sea-state duration [hour]",
+            min_value=0.1,
+            value=3.0,
+            step=0.5,
+        )
+        n_points = st.slider("Contour points", 16, 721, 181, 5)
+
+    try:
+        if scatter_file is not None:
+            raw_scatter = read_uploaded_file(scatter_file)
+        else:
+            sample_path = Path("data/wave_scatter_sample.csv")
+            raw_scatter = pd.read_csv(sample_path)
+            controls.caption(f"Using sample: {sample_path}")
+
+        scatter = parse_wave_scatter(raw_scatter)
+        contour = compute_iform_contour(
+            scatter,
+            return_period_years=return_period,
+            duration_hours=duration_hours,
+            n_points=n_points,
+        )
+        design_waves = extract_design_waves(contour, design_duration_hours=duration_hours)
+    except Exception as exc:
+        st.error(str(exc))
+        return
+
+    beta = float(contour["beta"].iloc[0])
+    target_probability = float(contour["target_exceedance_probability"].iloc[0])
+    c1, c2, c3, c4 = output.columns(4)
+    c1.metric("Scatter cells", len(scatter))
+    c2.metric("Beta", f"{beta:.3f}")
+    c3.metric("Max contour Hs", f"{contour['Hs'].max():.2f} m")
+    c4.metric("Target p", f"{target_probability:.2e}")
+
+    matrix = scatter_probability_matrix(scatter)
+    fig = go.Figure()
+    fig.add_trace(
+        go.Heatmap(
+            x=[float(value) for value in matrix.columns],
+            y=[float(value) for value in matrix.index],
+            z=matrix.values,
+            colorscale="Blues",
+            colorbar={"title": "Probability"},
+            hovertemplate="Tp=%{x:.2f}s<br>Hs=%{y:.2f}m<br>p=%{z:.4%}<extra></extra>",
+            name="scatter",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=contour["Tp"],
+            y=contour["Hs"],
+            mode="lines",
+            name="IFORM contour",
+            line={"color": "#c2410c", "width": 3},
+            hovertemplate="Tp=%{x:.2f}s<br>Hs=%{y:.2f}m<extra></extra>",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=design_waves["Tp"],
+            y=design_waves["Hs"],
+            mode="markers+text",
+            text=design_waves["criterion"],
+            textposition="top center",
+            name="Design wave",
+            marker={"color": "#0f766e", "size": 10, "line": {"color": "white", "width": 1}},
+            hovertemplate=(
+                "%{text}<br>Tp=%{x:.2f}s<br>Hs=%{y:.2f}m"
+                "<br>Hdesign=%{customdata[0]:.2f}m<extra></extra>"
+            ),
+            customdata=design_waves[["H_design"]],
+        )
+    )
+    fig.update_layout(
+        title="Wave scatter and IFORM contour",
+        xaxis_title="Tp [s]",
+        yaxis_title="Hs [m]",
+        template="plotly_white",
+        height=620,
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+    st.markdown("#### Design Waves")
+    st.dataframe(
+        design_waves.round(
+            {
+                "Hs": 3,
+                "Tp": 3,
+                "H_design": 3,
+                "T_design": 3,
+                "Hmax_MPM": 3,
+                "Tz_estimated": 3,
+                "N_waves": 1,
+                "steepness_Hs": 4,
+                "steepness_Hdesign": 4,
+                "L0": 2,
+                "theta_deg": 1,
+                "beta": 3,
+            }
+        ),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    with st.expander("Parsed scatter and contour data"):
+        st.dataframe(scatter, use_container_width=True, hide_index=True)
+        st.dataframe(contour, use_container_width=True, hide_index=True)
+
+    d1, d2 = st.columns(2)
+    d1.download_button(
+        "Download contour CSV",
+        contour.to_csv(index=False).encode("utf-8"),
+        file_name="iform_contour.csv",
+        mime="text/csv",
+    )
+    d2.download_button(
+        "Download design waves CSV",
+        design_waves.to_csv(index=False).encode("utf-8"),
+        file_name="design_waves.csv",
+        mime="text/csv",
+    )
+
+
 def show_sql_tab():
     st.subheader("Database Preview")
     table_name = st.selectbox("Table", ["design_results", "rao_data"])
@@ -1413,8 +1561,16 @@ def main():
     design_df = load_design_results()
     filtered_design_df = filter_design_data(design_df)
 
-    tab_input, tab_review, tab_design, tab_corr, tab_rao, tab_sql = st.tabs(
-        ["Data Input", "Engineering Review", "Design Results", "Correlation", "RAO", "SQLite"]
+    tab_input, tab_review, tab_design, tab_corr, tab_rao, tab_wave, tab_sql = st.tabs(
+        [
+            "Data Input",
+            "Engineering Review",
+            "Design Results",
+            "Correlation",
+            "RAO",
+            "Wave IFORM",
+            "SQLite",
+        ]
     )
 
     with tab_input:
@@ -1427,6 +1583,8 @@ def main():
         show_correlation_tab(filtered_design_df)
     with tab_rao:
         show_rao_tab()
+    with tab_wave:
+        show_wave_iform_tab()
     with tab_sql:
         show_sql_tab()
 
